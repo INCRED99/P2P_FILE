@@ -1,0 +1,14 @@
+# Secrets: a committed .env or API key on a public repo is a leaked secret.
+.env
+
+# Python virtual environments (yours is named venv; .venv is the common alternative)
+venv/
+.venv/
+
+# Python bytecode caches
+__pycache__/
+*.pyc
+
+# Node / frontend (used from the Slice 1 frontend onward)
+node_modules/
+dist/

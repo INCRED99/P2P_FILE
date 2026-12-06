@@ -1,0 +1,6 @@
+# Lower bounds only. After installing, run `pip freeze > requirements.txt` (UTF-8) to pin exact versions.
+fastapi>=0.110
+uvicorn[standard]>=0.27   # [standard] adds WebSocket suppoPrt (websockets library) - plain uvicorn may not serve /ws
+redis>=5.0.1              # includes redis.asyncio and client.aclose()
+pydantic>=2.5             # v2 API (TypeAdapter, discriminated unions)
+pydantic-settings>=2.1    # reads settings from environment variables / .env
