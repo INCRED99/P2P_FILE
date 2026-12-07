@@ -40,4 +40,4 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Build Settings once and reuse it (lru_cache), so .env is read a single time."""
-    return Settings()
+    return Settings() 
