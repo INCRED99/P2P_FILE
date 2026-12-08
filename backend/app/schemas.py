@@ -34,7 +34,7 @@ class AnswerMsg(BaseModel):
 
 
 class IceCandidateMsg(BaseModel):
-    """One ICE candidate (RTCIceCandidateInit as JSON). None marks end-of-candidates."""
+    """One ice candidate (RTCIceCandidateInit as JSON). None marks end-of-candidates."""
     type: Literal["ice-candidate"]
     candidate: dict[str, Any] | None = None
 
