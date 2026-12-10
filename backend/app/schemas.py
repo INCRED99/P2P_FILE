@@ -18,8 +18,10 @@ class JoinMsg(BaseModel):
     """First message on a connection. peer_token is present only when rejoining (N7 A)."""
     type: Literal["join"]
     room_id: RoomId
-    peer_token: str | None = Field(default=None, min_length=16, max_length=64)
-
+    # C9: same safe alphabet as room_id. Tokens come from secrets.token_urlsafe(16).
+    peer_token: str | None = Field(
+        default=None, min_length=16, max_length=64, pattern=ROOM_ID_PATTERN
+    )
 
 class OfferMsg(BaseModel):
     """WebRTC session description offer, relayed to the other peer untouched."""
