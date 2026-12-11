@@ -8,6 +8,9 @@ Settings can be overridden with environment variables:
   SMOKE_WS      WebSocket URL                   (default ws://localhost:8000/ws)
   SMOKE_ORIGIN  an allowed Origin (must be in ALLOWED_ORIGINS)  (default http://localhost:5173)
   SMOKE_GRACE   room_ttl_seconds of the server  (default 60)
+
+Rerun trap: the LAST section (rate limit) uses up the room-creation quota
+(10 rooms per 60 s per IP). Wait a minute or run `docker restart p2p-redis` before a rerun.
 """
 import asyncio
 import json
@@ -15,6 +18,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from email.message import Message  # type of response headers (case-insensitive .get)
 
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
@@ -52,6 +56,17 @@ def http(method: str, path: str) -> tuple[int, dict | None]:
 async def http_async(method: str, path: str) -> tuple[int, dict | None]:
     # urllib blocks, so run it in a thread to keep the event loop free.
     return await asyncio.to_thread(http, method, path)
+
+
+def http_headers(method: str, path: str) -> tuple[int, Message]:
+    """Like http(), but returns (status, headers). Needed to read Retry-After on a 429.
+    HTTPError is a normal answer here too: urllib raises it for 4xx/5xx, and it carries headers."""
+    req = urllib.request.Request(HTTP_URL + path, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.headers
+    except urllib.error.HTTPError as err:
+        return err.code, err.headers
 
 
 async def open_ws(origin: str | None = ORIGIN):
@@ -201,6 +216,23 @@ async def main() -> None:
             ttl = info["ttl_seconds"]
             break
     check(f"empty room TTL shrank to the grace period (<= {GRACE}s)", ttl is not None)
+
+    # ---------------------------------------------------------------- rate limit (K1 B)
+    # MUST stay last: it uses up the room-creation quota, so any later POST /rooms would get 429.
+    print("Rate limit (K1 B)")
+    status, headers = 200, None
+    for _ in range(15):  # earlier checks already used 1 room; the limit is 10 per window
+        status, headers = await asyncio.to_thread(http_headers, "POST", "/rooms")
+        if status == 429:
+            break
+    check("repeated POST /rooms eventually -> 429", status == 429)
+
+    retry_after = headers.get("Retry-After") if status == 429 else None
+    check("429 carries a Retry-After header", retry_after is not None)
+    check(
+        "Retry-After is a whole number of seconds from 1 to the window (60)",
+        retry_after is not None and retry_after.isdigit() and 1 <= int(retry_after) <= 60,
+    )
 
 
 if __name__ == "__main__":

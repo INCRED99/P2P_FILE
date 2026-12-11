@@ -71,19 +71,31 @@ async def safe_close(ws: WebSocket, code: int = 1000) -> None:
         pass
 
 
+def client_ip(request: Request, settings: Settings) -> str:
+    """K1 B: which address is 'the client' for rate limiting?
+    Default: the direct TCP peer. With trust_proxy_headers on, the first X-Forwarded-For
+    value is used instead. Enable that ONLY behind a proxy you control that overwrites the
+    header, because any client can send a fake one."""
+    if settings.trust_proxy_headers:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else "unknown"
+
+
 # ---------------------------------------------------------------------------------------
 # App setup
 # ---------------------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Runs once at startup and once at shutdown."""
-    # this fn: connects with redis, closes the client if redis is down
     settings = get_settings()
     # decode_responses=True: Redis returns str instead of bytes (rooms.py expects str).
     client = Redis.from_url(settings.redis_url, decode_responses=True)
     store = RoomStore(client, settings)
     try:
-        await store.ping()  # C6: server refuses to start if Redis is down
+        await store.ping()  # C6: refuse to start if Redis is down
     except Exception:
         log.error("Cannot reach Redis at %s. Start it: docker start p2p-redis", settings.redis_url)
         raise
@@ -125,7 +137,19 @@ async def health(request: Request):
 @app.post("/rooms")
 async def create_room(request: Request):
     """Create an empty room and return its ID. The client builds the share link from it."""
-    room_id = await get_store(request).create_room()
+    store = get_store(request)
+
+    # K1 B: one client may only create so many rooms per time window.
+    allowed, retry_after = await store.check_create_rate(client_ip(request, get_settings()))
+    if not allowed:
+        log.warning("room creation rate limit hit")
+        raise HTTPException(
+            status_code=429,
+            detail="Too many rooms created. Try again later.",
+            headers={"Retry-After": str(retry_after)},  # seconds until the window resets
+        )
+
+    room_id = await store.create_room()
     log.info("room created %s...", short(room_id))
     return {"room_id": room_id}
 
@@ -157,13 +181,16 @@ class Session:
         self.settings = settings
         self.room_id: str | None = None  # set after a successful join
         self.slot: int | None = None
+        # K3 B: the generation number Redis gave this connection when it claimed the slot.
+        # On disconnect it is sent back, so Redis can ignore the report if the slot has
+        # been claimed again since (e.g. the same peer rejoined on a new socket).
+        self.gen: int | None = None
         self.violations = 0
 
     async def reject(self, code: ErrorCode, detail: str, strike: bool = True) -> bool:
         """Send an error reply (N8 B). Returns True if the connection must now close.
         strike=False for honest timing errors (e.g. peer just left), so a normal client
         is never kicked for them."""
-        #bad message: broken json, too large, join twice. etc. this is counted as violations.
         await safe_send(self.ws, error_msg(code, detail))
         if not strike:
             return False
@@ -220,7 +247,7 @@ class Session:
             if should_close:
                 return
 
-    async def on_join(self, msg: JoinMsg) -> bool: #claim a seat and introduce the peers
+    async def on_join(self, msg: JoinMsg) -> bool:
         if self.room_id is not None:
             return await self.reject(ErrorCode.ALREADY_JOINED, "This connection already joined a room.")
 
@@ -232,14 +259,16 @@ class Session:
             return await self.reject(ErrorCode.ROOM_FULL, "Room already has two peers.")
 
         # status is "joined" (fresh peer) or "rejoined" (same peer came back with its token).
-        rooms = registry.setdefault(msg.room_id, {}) # regsiter the socket in the registry.
+        # No await between here and the end of the registry update, so no other task can
+        # interleave with it.
+        rooms = registry.setdefault(msg.room_id, {})
         old_ws = rooms.get(result.slot)
-        rooms[result.slot] = self.ws  # self.ws: this connection socket
-        self.room_id, self.slot = msg.room_id, result.slot
+        rooms[result.slot] = self.ws
+        self.room_id, self.slot, self.gen = msg.room_id, result.slot, result.gen
 
-        # Rejoin race (known limitation): the old socket may not be closed yet.
-        # We replaced it in the registry, so its cleanup() will see it is no longer the
-        # owner of the slot and will not mark the slot as left.
+        # Rejoin: the old socket may not be closed yet. We replaced it in the registry, so
+        # its cleanup() sees it no longer owns the slot and does nothing. Even if it got
+        # further, Redis would ignore its report because its generation is out of date (K3 B).
         if old_ws is not None and old_ws is not self.ws:
             await safe_close(old_ws, code=1000)
 
@@ -264,7 +293,7 @@ class Session:
             await safe_send(self.ws, {"type": "create-offer"})
         return False
 
-    async def on_relay(self, msg: OfferMsg | AnswerMsg | IceCandidateMsg) -> bool: 
+    async def on_relay(self, msg: OfferMsg | AnswerMsg | IceCandidateMsg) -> bool:
         """Forward offer / answer / ice-candidate to the other peer, content untouched."""
         if self.room_id is None or self.slot is None:
             return await self.reject(ErrorCode.NOT_JOINED, "Join a room first.")
@@ -283,7 +312,7 @@ class Session:
 
     async def cleanup(self) -> None:
         """Runs when the connection ends for any reason (leave, close, crash)."""
-        if self.room_id is None or self.slot is None:
+        if self.room_id is None or self.slot is None or self.gen is None:
             return  # never joined, nothing to undo
 
         rooms = registry.get(self.room_id)
@@ -296,11 +325,18 @@ class Session:
             del registry[self.room_id]
 
         # Slot stays reserved for the grace period (N2 B); Redis shrinks the TTL if the
-        # room is now empty.
+        # room is now empty. K3 B: Redis answers False if this report is stale, meaning the
+        # peer already rejoined on a newer socket. Then nobody left, so say nothing.
+        applied = True
         try:
-            await self.store.mark_left(self.room_id, self.slot)
+            applied = await self.store.mark_left(self.room_id, self.slot, self.gen)
         except Exception:
+            # Redis trouble: we cannot tell. This socket really is gone, so still inform the peer.
             log.exception("mark_left failed for room=%s...", short(self.room_id))
+
+        if not applied:
+            log.info("stale leave ignored room=%s... slot=%s", short(self.room_id), self.slot)
+            return
 
         if peer_ws is not None:
             await safe_send(peer_ws, {"type": "peer-left", "slot": self.slot})
@@ -308,8 +344,8 @@ class Session:
 
 
 @app.websocket("/ws")
-async def signaling(websocket: WebSocket): # guards the connection using CORS, assigns a session,and gurantees cleanup(the peer left )
-    settings = get_settings()  # load settings,it is cached,  so .env is loaded just once. 
+async def signaling(websocket: WebSocket):
+    settings = get_settings()
 
     # Browsers do not apply CORS to WebSockets, so check Origin by hand.
     # C5: a missing Origin header is allowed (non-browser tools send none, and any
