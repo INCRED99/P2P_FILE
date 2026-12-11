@@ -5,6 +5,7 @@ setting in one place and Pydantic validates the types (a bad port or number fail
 """
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,6 +32,19 @@ class Settings(BaseSettings):
     # ... and how many bad messages one connection may send before it is closed.
     max_violations: int = 5
 
+    # K1 B: rate limit on POST /rooms. One IP may create at most `create_rate_limit` rooms
+    # per `create_rate_window_seconds`. Without it, a loop of POST /rooms fills Redis with
+    # rooms that each live up to 24 hours. ge=1 makes a zero or negative value fail at startup.
+    create_rate_limit: int = Field(default=10, ge=1)
+    create_rate_window_seconds: int = Field(default=60, ge=1)
+
+    # K1 B: which IP address is "the client"?
+    #  False (default): use the address of the direct TCP connection.
+    #  True: use the first value of the X-Forwarded-For header. Turn this on ONLY when a
+    #  reverse proxy you control sits in front of the server and sets that header. If no such
+    #  proxy exists, any client can send a fake header and dodge the limit.
+    trust_proxy_headers: bool = False
+
     @property
     def origins_list(self) -> list[str]:
         """Turn the comma separated string into a clean list for origin checks."""
@@ -40,4 +54,4 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Build Settings once and reuse it (lru_cache), so .env is read a single time."""
-    return Settings() 
+    return Settings()
