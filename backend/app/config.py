@@ -5,10 +5,24 @@ setting in one place and Pydantic validates the types (a bad port or number fail
 """
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+class IceServer(BaseModel):
+    """One entry of the list the browser passes to RTCPeerConnection (I1 A, I2 A).
+    STUN needs only `urls`. username and credential stay empty until TURN exists."""
+    urls: str | list[str]
+    username: str | None = None
+    credential: str | None = None
 
+    @field_validator("urls")
+    @classmethod
+    def urls_must_use_known_schemes(cls, value: str | list[str]) -> str | list[str]:
+        # A typo here would only show up later as a confusing WebRTC error in the browser.
+        for url in [value] if isinstance(value, str) else value:
+            if not url.startswith(("stun:", "turn:", "turns:")):
+                raise ValueError(f"ICE url must start with stun:, turn: or turns: (got {url!r})")
+        return value
 class Settings(BaseSettings):
     # Read backend/.env when it exists (run uvicorn from the backend/ folder).
     # extra="ignore": keys this slice does not use (e.g. the Sarvam keys) do not cause errors.
@@ -44,6 +58,12 @@ class Settings(BaseSettings):
     #  reverse proxy you control sits in front of the server and sets that header. If no such
     #  proxy exists, any client can send a fake header and dodge the limit.
     trust_proxy_headers: bool = False
+     # I1 A / I2 A: ICE servers handed to browsers by GET /ice-servers. In .env this is a
+    # JSON string. pydantic-settings parses it and validates every entry at startup.
+    # Default: one public STUN server. TURN can be added later by config only.
+    ice_servers: list[IceServer] = Field(
+        default_factory=lambda: [IceServer(urls="stun:stun.l.google.com:19302")]
+    )
 
     @property
     def origins_list(self) -> list[str]:
