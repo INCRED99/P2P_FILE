@@ -4,11 +4,10 @@
  * It opens the socket, sends `join` (with the saved peer token when there is one), turns
  * every server message into state, and closes the socket when the component goes away.
  *
+ * Other code (usePeer) can call subscribe() to receive every server message (W2 B).
+ *
  * Use it in a component that is only rendered when a room ID exists, with key={roomId}.
  * A new key means a fresh component, so all state resets by itself when the room changes.
- *
- * Slice 1 scope: connect, join, show messages. `create-offer`, offer, answer and
- * ice-candidate are only logged here. WebRTC itself comes in the next slice.
  */
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
@@ -27,6 +26,9 @@ import { loadToken, saveToken } from "./roomLink";
 // ---- state -----------------------------------------------------------------------------
 
 export type Status = "connecting" | "joined" | "disconnected" | "error";
+
+/** A function that wants to be told about every server message. */
+export type MessageListener = (msg: ServerMessage) => void;
 
 export interface LogEntry {
     id: number;
@@ -112,6 +114,7 @@ function reducer(state: SignalingState, action: Action): SignalingState {
 
 // ---- helpers ---------------------------------------------------------------------------
 
+/** Builds one log line with the current time. */
 function makeEntry(direction: NewLogEntry["direction"], text: string): NewLogEntry {
     return { direction, text, time: new Date().toLocaleTimeString() };
 }
@@ -145,8 +148,10 @@ function describe(msg: ClientMessage | ServerMessage): string {
 export function useSignaling(roomId: string) {
     const [state, dispatch] = useReducer(reducer, initialState);
     const socketRef = useRef<WebSocket | null>(null); // the live socket, for send()
+    const listenersRef = useRef(new Set<MessageListener>()); // who wants server messages
     const [attempt, setAttempt] = useState(0); // bump it to open a fresh socket (rejoin)
 
+    // Opens the socket and wires its events. Runs again when the room or attempt changes.
     useEffect(() => {
         const ws = new WebSocket(WS_URL);
         socketRef.current = ws;
@@ -156,6 +161,7 @@ export function useSignaling(roomId: string) {
         // otherwise two sockets would join the room as two different peers.
         let active = true;
 
+        // Connected: ask to join the room.
         ws.onopen = () => {
             if (!active) return;
             const join: JoinMsg = { type: "join", room_id: roomId, peer_token: loadToken(roomId) };
@@ -163,6 +169,7 @@ export function useSignaling(roomId: string) {
             dispatch({ type: "log", entry: makeEntry("out", describe(join)) });
         };
 
+        // A server message arrived: log it, update state, then tell the listeners.
         ws.onmessage = (event: MessageEvent) => {
             if (!active || typeof event.data !== "string") return;
             const msg = parseServerMessage(event.data);
@@ -187,16 +194,21 @@ export function useSignaling(roomId: string) {
                     dispatch({ type: "server-error", msg });
                     break;
                 default:
-                    break; // create-offer, offer, answer, ice-candidate: WebRTC slice
+                    break; // WebRTC messages change no state here; listeners handle them
             }
+
+            // Hand every message, in arrival order, to each subscriber.
+            listenersRef.current.forEach((listener) => listener(msg));
         };
 
+        // The server or network closed the socket.
         ws.onclose = (event: CloseEvent) => {
             if (!active) return; // a socket we closed ourselves in the cleanup below
             dispatch({ type: "log", entry: makeEntry("info", `connection closed (code ${event.code})`) });
             dispatch({ type: "closed" });
         };
 
+        // Cleanup: ignore this socket from now on and close it.
         return () => {
             active = false;
             ws.close();
@@ -213,11 +225,20 @@ export function useSignaling(roomId: string) {
         return true;
     }, []);
 
+    /** Add a listener for server messages. Returns a function that removes it. */
+    const subscribe = useCallback((listener: MessageListener) => {
+        const listeners = listenersRef.current;
+        listeners.add(listener);
+        return () => {
+            listeners.delete(listener);
+        };
+    }, []);
+
     /** H2 A: no automatic reconnect. The Rejoin button calls this; the saved token is reused. */
     const rejoin = useCallback(() => {
         dispatch({ type: "connecting" });
         setAttempt((n) => n + 1);
     }, []);
 
-    return { state, send, rejoin };
+    return { state, send, subscribe, rejoin };
 }
