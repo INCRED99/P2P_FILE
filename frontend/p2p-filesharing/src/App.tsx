@@ -1,15 +1,16 @@
 /**
- * App.tsx - the whole Slice 1 screen (F4 B: plain, no radar styling yet).
+ * App.tsx - lobby and room screen (F4 B: plain, no radar styling yet).
  *
  *   No room yet  -> "lobby": create a room, or join by pasting a link / room ID
- *   In a room    -> RoomView: status, your slot, other peer, copy-link, message log
+ *   In a room    -> RoomView: status, slot, other peer, copy-link, peer messages, log
  *
- * App owns the question "which room am I in?" (roomId). RoomView owns the connection.
+ * App owns the question "which room am I in?" (roomId). RoomView owns the connections.
  */
 import { useEffect, useState, type FormEvent } from "react";
 
 import { ApiError, createRoom } from "./api";
 import { buildRoomLink, getRoomIdFromUrl, isValidRoomId, setRoomIdInUrl } from "./roomLink";
+import { usePeer } from "./usePeer";
 import { useSignaling, type Status } from "./useSignaling";
 
 const STATUS_LABEL: Record<Status, string> = {
@@ -30,12 +31,16 @@ function extractRoomId(input: string): string | null {
 
 // ---- the room screen -------------------------------------------------------------------
 
+/** One room: connects to the server and to the other browser, and shows both. */
 function RoomView({ roomId, onLeave }: { roomId: string; onLeave: () => void }) {
-  // The hook opens the WebSocket on mount and closes it on unmount.
-  const { state, rejoin } = useSignaling(roomId);
+  // Signaling plane: the WebSocket to the server.
+  const { state, send, subscribe, rejoin } = useSignaling(roomId);
+  // Data plane: the direct WebRTC link. Must come after useSignaling.
+  const { received } = usePeer(send, subscribe, state.status);
   const [copyNote, setCopyNote] = useState<string | null>(null);
   const link = buildRoomLink(roomId);
 
+  /** Copies the share link and reports the result. */
   async function handleCopy() {
     try {
       await navigator.clipboard.writeText(link);
@@ -82,6 +87,15 @@ function RoomView({ roomId, onLeave }: { roomId: string; onLeave: () => void }) 
         </button>
       </div>
 
+      {/* Text that came straight from the other browser, not through the server. */}
+      <h3>Peer messages</h3>
+      <ul className="log">
+        {received.map((text, index) => (
+          // The list only grows, so the position is a safe key.
+          <li key={index}>{text}</li>
+        ))}
+      </ul>
+
       <h3>Signaling messages</h3>
       {/* Newest first, so there is no scrolling logic to write. */}
       <ul className="log">
@@ -101,6 +115,7 @@ function RoomView({ roomId, onLeave }: { roomId: string; onLeave: () => void }) 
 
 // ---- the app ---------------------------------------------------------------------------
 
+/** Chooses between the lobby and the room screen. */
 export default function App() {
   // Passing the function (not calling it) runs it only once, on the first render.
   const [roomId, setRoomId] = useState<string | null>(getRoomIdFromUrl);
@@ -115,6 +130,7 @@ export default function App() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
+  /** Asks the server for a new room and enters it. */
   async function handleCreate() {
     setCreating(true);
     setLobbyError(null);
@@ -129,6 +145,7 @@ export default function App() {
     }
   }
 
+  /** Enters the room typed or pasted into the form. */
   function handleJoin(event: FormEvent) {
     event.preventDefault(); // stop the browser from reloading the page
     const id = extractRoomId(joinInput);
@@ -141,6 +158,7 @@ export default function App() {
     setRoomId(id);
   }
 
+  /** Returns to the lobby; unmounting RoomView closes both connections. */
   function handleLeave() {
     // Remove "#<room id>" from the address bar, keep the rest of the URL.
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -151,7 +169,7 @@ export default function App() {
   return (
     <main className="app">
       <h1>
-        P2P File Share <span className="tag">Slice 1: signaling only</span>
+        P2P File Share <span className="tag">Slice 2: WebRTC test</span>
       </h1>
 
       {roomId === null ? (
